@@ -222,6 +222,7 @@ window.__ModuleLoader__.load({
       clearFilters: '清除筛选',
       loading: '正在读取已安装插件…',
       loadFailed: '无法读取已安装插件。',
+      refreshFailed: '刷新已安装插件失败：{reason}',
       empty: '还没有安装其他插件。',
       emptySearch: '没有匹配的插件。',
       emptyUpdates: '没有可更新的插件。',
@@ -257,6 +258,7 @@ window.__ModuleLoader__.load({
       selfUpdateNote: '自我更新：不会先删除当前插件。',
       updateInterrupted: '插件重新加载后未能取得更新结果；请刷新页面确认版本。',
       updatedToast: '已把 {name} 更新到 v{version}。',
+      updatedOverriddenToast: '已安装 {name} v{version}，但被更高优先级的配置覆盖，未实际生效。',
       updatedRestartToast: '已安装 {name} v{version}，重启后生效。',
       rolledBackToast: '更新 {name} 失败，已回滚到 v{version}。',
       rolledBackRestartToast: '更新 {name} 失败，已安装回 v{version}；重启后完成回滚。',
@@ -361,6 +363,7 @@ window.__ModuleLoader__.load({
       clearFilters: 'Clear filters',
       loading: 'Reading installed plugins…',
       loadFailed: 'Could not read installed plugins.',
+      refreshFailed: 'Could not refresh installed plugins: {reason}',
       empty: 'No other plugins are installed yet.',
       emptySearch: 'No matching plugins.',
       emptyUpdates: 'No plugins have an available update.',
@@ -396,6 +399,7 @@ window.__ModuleLoader__.load({
       selfUpdateNote: 'Self-update: the running plugin is not removed first.',
       updateInterrupted: 'The plugin reloaded before it reported a result; refresh the page to confirm the version.',
       updatedToast: 'Updated {name} to v{version}.',
+      updatedOverriddenToast: 'Installed {name} v{version}, but a higher-priority layer overrides it.',
       updatedRestartToast: 'Installed {name} v{version}; it takes effect after a restart.',
       rolledBackToast: 'Updating {name} failed and rolled back to v{version}.',
       rolledBackRestartToast: 'Updating {name} failed; v{version} is installed and the rollback completes after a restart.',
@@ -501,9 +505,35 @@ window.__ModuleLoader__.load({
       checkedAt: 0,
       error: null,
     })
+    // An update run outlives one mounted tab: switching tabs unmounts the tab
+    // while the Host job and its polling continue. This store is the single
+    // source of its progress, failure and completion notice.
+    const updateRunStore = createStore({
+      active: null,
+      failure: null,
+      notice: null,
+    })
     let updatesPromise = null
+    let updatesForcePromise = null
     let updatesController = null
     let disposed = false
+    let updateRunInFlight = false
+    let updateRunController = null
+    const inventoryRefreshListeners = new Set()
+
+    function patchUpdateRun(patch) {
+      updateRunStore.set({ ...updateRunStore.get(), ...patch })
+    }
+
+    async function refreshInventories() {
+      await Promise.all([...inventoryRefreshListeners].map((refresh) => {
+        try {
+          return Promise.resolve(refresh())
+        } catch {
+          return Promise.resolve()
+        }
+      }))
+    }
 
     function messageOf(error) {
       if (error && typeof error === 'object' && typeof error.message === 'string') return error.message
@@ -520,23 +550,35 @@ window.__ModuleLoader__.load({
 
     async function readInventory(remote) {
       const [bundleResult, pluginResult] = await Promise.all([
-        remote.pluginManager.listBundles(),
+        remote.pluginManager.listBundles({}),
         remote.pluginManager.listPlugins(),
       ])
       const bundles = unwrap(bundleResult, 'listBundles')
       const plugins = unwrap(pluginResult, 'listPlugins')
       return {
+        // Keep installed bundles whose files are missing/unreadable too: DSH
+        // reports them as installed:true with availability:'missing' and an
+        // error, and those are the ones most worth showing for diagnosis.
         bundles: (Array.isArray(bundles) ? bundles : []).filter((bundle) => (
-          bundle
-          && bundle.installed === true
-          && bundle.availability === 'profile'
+          bundle && bundle.installed === true
         )),
         plugins: Array.isArray(plugins) ? plugins : [],
       }
     }
 
     function ensureUpdates(force) {
-      if (updatesPromise !== null) return updatesPromise
+      if (updatesPromise !== null) {
+        if (!force) return updatesPromise
+        if (updatesForcePromise === null) {
+          // A forced check requested while one is already pending must still
+          // run against fresh state after the current request settles.
+          updatesForcePromise = updatesPromise.then(() => {
+            updatesForcePromise = null
+            return disposed ? null : ensureUpdates(true)
+          })
+        }
+        return updatesForcePromise
+      }
       if (disposed) return Promise.resolve(null)
 
       const previous = updatesStore.get()
@@ -603,6 +645,16 @@ window.__ModuleLoader__.load({
         const sync = () => setSnapshot(updatesStore.get())
         sync()
         return updatesStore.subscribe(sync)
+      }, [])
+      return snapshot
+    }
+
+    function useUpdateRun() {
+      const [snapshot, setSnapshot] = useState(updateRunStore.get)
+      useEffect(() => {
+        const sync = () => setSnapshot(updateRunStore.get())
+        sync()
+        return updateRunStore.subscribe(sync)
       }, [])
       return snapshot
     }
@@ -804,8 +856,14 @@ window.__ModuleLoader__.load({
         return { tone: 'error', text: t('updateFailedToast', { name, reason: t('unknownError') }) }
       }
       if (result.status === 'updated') {
+        if (result.overridden === true) {
+          return {
+            tone: 'warn',
+            text: t('updatedOverriddenToast', { name, version: result.toVersion }),
+          }
+        }
         return {
-          tone: result.overridden ? 'warn' : 'success',
+          tone: 'success',
           text: t('updatedToast', { name, version: result.toVersion }),
         }
       }
@@ -1309,11 +1367,14 @@ window.__ModuleLoader__.load({
       const [expandedNames, setExpandedNames] = useState(() => new Set())
       const [busyKeys, setBusyKeys] = useState({})
       const [notice, setNotice] = useState(null)
-      const [updating, setUpdating] = useState(null)
-      const [updateFailure, setUpdateFailure] = useState(null)
+      const updateRun = useUpdateRun()
+      const updating = updateRun.active
+      const updateFailure = updateRun.failure
+      const runNotice = updateRun.notice
+      const shownNotice = notice ?? runNotice
       const updateState = useUpdates()
       const loadGeneration = useRef(0)
-      const updateInFlight = useRef(false)
+      const refreshRef = useRef(null)
       const translate = typeof p.t === 'function' ? p.t : ((key) => key)
       const resolveText = typeof p.resolveText === 'function' ? p.resolveText : ((text) => text)
       const openTarget = typeof openPackage === 'function' ? openPackage : null
@@ -1352,20 +1413,27 @@ window.__ModuleLoader__.load({
           }))
         }
       }
+      refreshRef.current = refresh
 
       useEffect(() => {
+        const listener = () => refreshRef.current?.()
+        inventoryRefreshListeners.add(listener)
         void refresh()
-        if (updatesStore.get().status === 'idle') void ensureUpdates(false)
+        void ensureUpdates(false)
         return () => {
+          inventoryRefreshListeners.delete(listener)
           loadGeneration.current += 1
         }
       }, [])
 
       useEffect(() => {
-        if (!notice) return undefined
-        const timer = setTimeout(() => setNotice(null), 6000)
+        if (!shownNotice) return undefined
+        const timer = setTimeout(() => {
+          setNotice(null)
+          if (updateRunStore.get().notice !== null) patchUpdateRun({ notice: null })
+        }, 6000)
         return () => clearTimeout(timer)
-      }, [notice])
+      }, [shownNotice])
 
       async function toggleBundle(view) {
         const key = `bundle:${view.bundle.name}`
@@ -1394,14 +1462,16 @@ window.__ModuleLoader__.load({
 
       async function toggleRow(view, rowView) {
         const plugin = rowView.plugin
-        if (!plugin || typeof plugin.patchId !== 'string') return
+        if (!plugin || typeof plugin.patchId !== 'string' || typeof plugin.entryId !== 'string') return
         if (typeof setPluginEnabled !== 'function') return
         const key = `row:${rowView.row.entryId || rowView.row.rowId || rowView.row.moduleName}`
         if (busyKeys[key] || updating !== null) return
         const next = plugin.enabled !== true
         setBusyKeys((previous) => ({ ...previous, [key]: true }))
         try {
-          const result = await setPluginEnabled(plugin.patchId, next)
+          // DSH addresses a live Loader row by entryId and resolves the patch
+          // target itself; patchId is only the persistent row id.
+          const result = await setPluginEnabled(plugin.entryId, next)
           const change = unwrap(result, 'setPluginEnabled')
           setNotice(describeChange(change, rowView.title, next, translate))
           await refresh()
@@ -1463,7 +1533,7 @@ window.__ModuleLoader__.load({
 
           if (job !== null) {
             disconnectedSince = 0
-            setUpdating({ name: view.bundle.name, version: target, job })
+            patchUpdateRun({ active: { name: view.bundle.name, version: target, job } })
             if (job.done === true) {
               return job.result !== null && typeof job.result === 'object' ? job.result : null
             }
@@ -1501,23 +1571,20 @@ window.__ModuleLoader__.load({
               }
             }
           } catch {
-            // Keep polling until the deadline.
+            // The status route and the inventory fallback share this
+            // connection; a transient failure here must keep polling.
+            continue
           }
-          const reason = translate('updateInterrupted')
-          return {
-            status: 'failed',
-            name: view.bundle.name,
-            fromVersion: view.bundle.version,
-            toVersion: target,
-            reason,
-            failure: { code: 'interrupted', detail: reason },
-          }
+          // Neither the target nor the old version is visible yet. The Host
+          // job may be between removal and installation, so keep polling
+          // instead of declaring the update interrupted.
+          continue
         }
         return updateTimeoutResult(view, target)
       }
 
       async function runUpdate(view) {
-        if (updateInFlight.current || updating !== null) return
+        if (updateRunInFlight || updateRunStore.get().active !== null) return
         const target = view.updateInfo && typeof view.updateInfo.latest === 'string'
           ? view.updateInfo.latest
           : ''
@@ -1525,11 +1592,15 @@ window.__ModuleLoader__.load({
         if (target === '') return
         if (isSelf && !(view.updateInfo && view.updateInfo.provider === 'github')) return
 
-        updateInFlight.current = true
-        setUpdating({ name: view.bundle.name, version: target, job: null })
-        setUpdateFailure(null)
+        updateRunInFlight = true
+        patchUpdateRun({
+          active: { name: view.bundle.name, version: target, job: null },
+          failure: null,
+          notice: null,
+        })
         setNotice(null)
         const controller = new AbortController()
+        updateRunController = controller
         const timer = setTimeout(() => controller.abort(), UPDATE_REQUEST_TIMEOUT_MS)
         try {
           const response = await fetch(UPDATE_PATH, {
@@ -1551,15 +1622,17 @@ window.__ModuleLoader__.load({
           }
           if (!response.ok || payload === null || payload.ok !== true) {
             const failure = failureFromHttp(payload, view, target, null, 'update-failed')
-            setUpdateFailure(failure)
-            setNotice({
-              tone: 'error',
-              text: translate('updateFailedToast', {
-                name: view.title,
-                reason: failure.reason || translate('unknownError'),
-              }),
+            patchUpdateRun({
+              failure,
+              notice: {
+                tone: 'error',
+                text: translate('updateFailedToast', {
+                  name: view.title,
+                  reason: failure.reason || translate('unknownError'),
+                }),
+              },
             })
-            void refresh()
+            void refreshInventories()
             void ensureUpdates(true)
             return
           }
@@ -1572,29 +1645,31 @@ window.__ModuleLoader__.load({
             const jobId = typeof payload.jobId === 'string' ? payload.jobId : ''
             if (jobId === '') {
               const failure = failureFromHttp(null, view, target, new Error(translate('unknownError')), 'update-failed')
-              setUpdateFailure(failure)
-              setNotice({
-                tone: 'error',
-                text: translate('updateFailedToast', { name: view.title, reason: failure.reason }),
+              patchUpdateRun({
+                failure,
+                notice: {
+                  tone: 'error',
+                  text: translate('updateFailedToast', { name: view.title, reason: failure.reason }),
+                },
               })
-              void refresh()
+              void refreshInventories()
               void ensureUpdates(true)
               return
             }
             if (payload.job !== null && typeof payload.job === 'object') {
-              setUpdating({ name: view.bundle.name, version: target, job: payload.job })
+              patchUpdateRun({ active: { name: view.bundle.name, version: target, job: payload.job } })
             }
             result = await pollUpdateJob(view, target, jobId, controller)
             if (result === null) result = updateTimeoutResult(view, target)
           }
 
           if (result.status === 'rolled-back' || result.status === 'rollback-failed' || result.status === 'failed') {
-            setUpdateFailure(failureFromResult(result, view.title))
+            patchUpdateRun({ failure: failureFromResult(result, view.title) })
           } else {
-            setUpdateFailure(null)
+            patchUpdateRun({ failure: null })
           }
-          setNotice(describeUpdate(result, view.title, translate))
-          await refresh()
+          patchUpdateRun({ notice: describeUpdate(result, view.title, translate) })
+          await refreshInventories()
           await ensureUpdates(true)
         } catch (error) {
           const aborted = error !== null && typeof error === 'object' && error.name === 'AbortError'
@@ -1607,17 +1682,20 @@ window.__ModuleLoader__.load({
               'timeout',
             )
             : failureFromHttp(null, view, target, error)
-          setUpdateFailure(failure)
-          setNotice({
-            tone: 'error',
-            text: translate('updateFailedToast', { name: view.title, reason: failure.reason }),
+          patchUpdateRun({
+            failure,
+            notice: {
+              tone: 'error',
+              text: translate('updateFailedToast', { name: view.title, reason: failure.reason }),
+            },
           })
-          void refresh()
+          void refreshInventories()
           void ensureUpdates(true)
         } finally {
           clearTimeout(timer)
-          updateInFlight.current = false
-          setUpdating(null)
+          updateRunInFlight = false
+          if (updateRunController === controller) updateRunController = null
+          patchUpdateRun({ active: null })
         }
       }
 
@@ -1779,13 +1857,24 @@ window.__ModuleLoader__.load({
         updateFailure === null ? null : h(UpdateFailurePanel, {
           failure: updateFailure,
           t: translate,
-          onDismiss: () => setUpdateFailure(null),
+          onDismiss: () => patchUpdateRun({ failure: null }),
         }),
-        notice === null ? null : h('div', {
+        state.error !== null && state.bundles.length > 0 ? h('div', {
           className: 'ps-notice',
-          'data-tone': notice.tone,
+          'data-tone': 'error',
+          role: 'alert',
+        },
+        h('span', null, translate('refreshFailed', { reason: state.error })),
+        h('button', {
+          type: 'button',
+          className: 'ps-btn ps-light',
+          onClick: () => { void refresh() },
+        }, translate('retry'))) : null,
+        shownNotice === null ? null : h('div', {
+          className: 'ps-notice',
+          'data-tone': shownNotice.tone,
           role: 'status',
-        }, h('span', null, notice.text)),
+        }, h('span', null, shownNotice.text)),
         updateCount > 0
           ? h('div', { className: 'ps-update-callout' },
             h('span', { className: 'ps-callout-icon' }, h(IconUpdate, { size: 16 })),
@@ -1884,9 +1973,7 @@ window.__ModuleLoader__.load({
         : null
 
       useEffect(() => {
-        if (name !== null && updatesStore.get().status === 'idle') {
-          void ensureUpdates(false)
-        }
+        if (name !== null) void ensureUpdates(false)
       }, [name])
 
       if (name === null) return null
@@ -1918,7 +2005,25 @@ window.__ModuleLoader__.load({
       ctx.effect(() => () => {
         disposed = true
         if (updatesController !== null) updatesController.abort()
+        if (updateRunController !== null) updateRunController.abort()
       }, 'dsh-plugin-steward: update check cleanup')
+
+      if (typeof ctx.remote?.$on === 'function') {
+        ctx.effect(() => {
+          let off = null
+          try {
+            // The Host invalidates its update cache on this event. Refetch so
+            // the browser's update badges do not keep pre-change metadata.
+            off = ctx.remote.$on('plugin-manager/changed', () => {
+              if (disposed) return
+              void ensureUpdates(updatesPromise !== null)
+            })
+          } catch {
+            // Forwarded events are optional on older/minimal carriers.
+          }
+          return typeof off === 'function' ? off : () => {}
+        }, 'dsh-plugin-steward: refresh update metadata on plugin changes')
+      }
 
       const tabProps = () => ({
         t,

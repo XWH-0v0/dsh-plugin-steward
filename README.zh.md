@@ -65,16 +65,25 @@
 
 ## 更新来源
 
-- npm registry 包比较 registry 的 `latest` dist-tag。
+- npm registry 包比较 registry 的 `latest` dist-tag。只有 DSH 的
+  `pluginManager.listVersions` 确认目标版本声明了 bundle 且兼容当前 DSH 时才会提供更新；
+  不兼容或非 bundle 的版本不会显示为「可更新」。
+- registry 查询遵循 DSH 配置的 registry 计划。公共源走快速元数据读取，再经
+  `listVersions` 校验兼容性；私有或未知的 registry 直接通过 DSH 的 `listVersions`
+  读取（在 profile 内执行 `pnpm view`），因此 `.npmrc` 中的认证和代理同样生效。
 - 明确的 GitHub 包源比较最新 GitHub Release；只有 tag 是 SemVer 版本时才会提供更新。
   更新会安装该 Release tag 对应的精确 Git spec；失败时回滚到旧版本 tag，pinned 源则
   回滚到原 commit。
 - 不会下载 GitHub Release 附件，而是安装 release tag 指向的源码。
 - 公开 GitHub 仓库无需凭据。私有仓库或需要更高 API 限额时，在 Host 环境设置
-  `GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_PAT`；Git 安装本身仍需要 Host 配好 Git 凭据。
+  `GITHUB_TOKEN`、`GH_TOKEN` 或 `GITHUB_PAT`；token 用于 `api.github.com` 的 Release
+  查询，以及带认证的 API tarball 预检（不跟随重定向到 codeload）。Git 安装本身仍需要
+  Host 配好 Git 凭据。
 - 本地路径、`link:`、没有 SemVer Release 的 GitHub 源、tarball 和只读 bundle 不会自动更新。
   插件管家自身只有在通过 GitHub 源安装时才会自我更新。
-- 新版本是否兼容当前 DSH 由 `pluginManager.installBundle` 检查；不兼容时会触发回滚。
+- 安装会向 `pluginManager.installBundle` 传 `expected: { name, version }`，由 DSH 校验
+  包身份、版本和兼容性；安装失败会触发回滚。若文件已安装但激活失败，会如实报告失败，
+  不会当作成功。
 - 需要 DSH 重启才能完成的变更会显示 `restart-required`，不会伪装成已经生效。
 
 ## Host 接口

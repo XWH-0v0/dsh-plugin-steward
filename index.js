@@ -20,7 +20,7 @@ const CACHE_TTL_MS = 10 * 60 * 1000
 const FETCH_TIMEOUT_MS = 7000
 const UPDATE_BODY_BYTES = 8192
 const SELF_PACKAGE = '@local/dsh-plugin-steward'
-const STEWARD_VERSION = '1.2.3'
+const STEWARD_VERSION = '1.2.5'
 const PUBLIC_REGISTRIES = new Set([
   'https://registry.npmjs.org/',
   'https://registry.npmmirror.com/',
@@ -218,6 +218,10 @@ export function apply(ctx) {
       sendJson(res, 409, { error: 'update-in-progress' })
       return
     }
+    // Claim the single-flight slot before the first await. A completed job
+    // still needs its file cleared below; two requests arriving together must
+    // not both pass the guard while that clear is pending.
+    updating = true
     if (currentJob !== null) {
       await clearJob(ctx)
       currentJob = null
@@ -239,7 +243,6 @@ export function apply(ctx) {
       self: name === SELF_PACKAGE,
     })
     currentJob = job
-    updating = true
     await persistJob(ctx, job)
 
     const run = (async () => {
@@ -407,7 +410,14 @@ export function apply(ctx) {
       )
       if (rollback.restored) {
         await clearJournal(ctx)
-        if (currentJob !== null && !currentJob.done && currentJob.name === record.name) {
+        const succeededStatus = currentJob?.result?.status === 'updated'
+          || currentJob?.result?.status === 'restart-required'
+          || currentJob?.result?.status === 'rolled-back'
+        // The job may already have been persisted as an inferred failure at
+        // startup; replace that report once the rollback actually succeeded.
+        if (currentJob !== null && currentJob.name === record.name
+          && currentJob.version === record.toVersion
+          && !(currentJob.done && succeededStatus)) {
           finishJob(currentJob, {
             status: 'rolled-back',
             name: record.name,
@@ -555,7 +565,7 @@ async function performUpdate(ctx, load, name, requestedVersion, job) {
       job.detail = 'Checking the GitHub release source…'
       job.updatedAt = Date.now()
     }
-    if (!await preflightGitHubSource(info.repo, info.releaseTag)) {
+    if (!await preflightGitHubSource(info.repo, info.releaseTag, githubAccess())) {
       throw updateProblem('network', 'The GitHub release source did not answer; the installed version was left unchanged.')
     }
   }
@@ -587,6 +597,7 @@ async function performUpdate(ctx, load, name, requestedVersion, job) {
   let failure = null
   let deferredRemoval = false
   let removedChange = null
+  let installedChange = null
 
   try {
     if (!isSelf) {
@@ -627,8 +638,18 @@ async function performUpdate(ctx, load, name, requestedVersion, job) {
       )
       await persistJob(ctx, job)
     }
-    const attempt = await installVersion(ctx, installSpec, baseInstallArgs, registries, stages, 'install', job)
+    const attempt = await installVersion(
+      ctx,
+      installSpec,
+      baseInstallArgs,
+      registries,
+      stages,
+      'install',
+      job,
+      { name, version: requestedVersion },
+    )
     const installed = attempt.change
+    installedChange = installed
     if (installed === null || !installSucceeded(installed)) {
       throw attempt.error || updateProblem('install-failed', 'The new version could not be installed.')
     }
@@ -645,7 +666,10 @@ async function performUpdate(ctx, load, name, requestedVersion, job) {
     } catch {
       // A self-update may dispose this context mid-call; the install already succeeded.
     }
-    if (current !== null && current?.version !== requestedVersion && installed.version !== requestedVersion) {
+    const verified = current !== null
+      ? current.version === requestedVersion
+      : installed.version === requestedVersion
+    if (!verified) {
       throw updateProblem('verify-failed', 'The installed version did not become the requested version.')
     }
 
@@ -699,6 +723,29 @@ async function performUpdate(ctx, load, name, requestedVersion, job) {
     }
   }
   if (current?.installed === true && current.version === requestedVersion) {
+    // DSH keeps installed files when activation or publication fails after a
+    // successful package install. The version is on disk, but the update did
+    // not take effect: report the failure instead of a false success, and do
+    // not try to reinstall the old version over the new dependency.
+    if (installedChange?.application === 'failed' || installedChange?.application === 'cancelled') {
+      await clearJournal(ctx)
+      return {
+        status: 'failed',
+        provider: isGitHub ? 'github' : 'registry',
+        repo: githubRepo,
+        releaseTag: isGitHub && typeof info.releaseTag === 'string' ? info.releaseTag : null,
+        releaseUrl: isGitHub && typeof info.releaseUrl === 'string' ? info.releaseUrl : null,
+        name,
+        fromVersion,
+        toVersion: requestedVersion,
+        installedVersion: requestedVersion,
+        enabled,
+        registry: registry || null,
+        reason: failure?.message || 'The new version was installed but could not be activated.',
+        failure: problemOf(failure),
+        stages,
+      }
+    }
     await clearJournal(ctx)
     return {
       status: isSelf ? 'updated' : 'restart-required',
@@ -791,7 +838,7 @@ async function findInstalledBundle(ctx, name) {
 }
 
 /** Try one install spec against each preflighted registry, stopping at the first success. */
-async function installVersion(ctx, spec, baseInstallArgs, registries, stages, prefix, job) {
+async function installVersion(ctx, spec, baseInstallArgs, registries, stages, prefix, job, expected) {
   const candidates = registries.length > 0 ? registries : [null]
   let lastError = null
   let lastChange = null
@@ -800,7 +847,7 @@ async function installVersion(ctx, spec, baseInstallArgs, registries, stages, pr
   for (let index = 0; index < candidates.length; index += 1) {
     const registry = candidates[index]
     const stageName = index === 0 ? prefix : `${prefix}-${index + 1}`
-    const args = { ...baseInstallArgs }
+    const args = { ...baseInstallArgs, ...(expected === undefined ? {} : { expected }) }
     if (typeof registry === 'string' && registry !== '') args.registry = registry
 
     if (job) {
@@ -931,7 +978,16 @@ async function restoreOldVersion(ctx, name, fromVersion, rollbackSpecs, installA
   let lastError = null
   for (let index = 0; index < rollbackSpecs.length; index += 1) {
     const prefix = index === 0 ? 'rollback' : `rollback-${index + 1}`
-    const attempt = await installVersion(ctx, rollbackSpecs[index], installArgs, registries, stages, prefix, job)
+    const attempt = await installVersion(
+      ctx,
+      rollbackSpecs[index],
+      installArgs,
+      registries,
+      stages,
+      prefix,
+      job,
+      { name, version: fromVersion },
+    )
     if (attempt.change !== null && installSucceeded(attempt.change)) {
       try {
         const after = await findInstalledBundle(ctx, name)
@@ -957,19 +1013,9 @@ async function restoreOldVersion(ctx, name, fromVersion, rollbackSpecs, installA
  * asked alone so its package names never reach a public fallback.
  */
 async function planInstallRegistries(ctx, name, version, info, job) {
-  const configured = await registryConfig(ctx)
-  const candidates = []
-  const add = (value) => {
-    if (typeof value !== 'string') return
-    const normalized = normalizeRegistryUrl(value)
-    if (!/^https?:\/\/\S+/.test(normalized)) return
-    if (!candidates.includes(normalized)) candidates.push(normalized)
-  }
-
-  if (typeof info.registry === 'string') add(info.registry)
-  for (const fallback of configured.fallbacks) add(fallback)
-  add('https://registry.npmjs.org/')
-
+  const configured = await pluginRegistries(ctx)
+  const requested = typeof info.registry === 'string' ? info.registry : undefined
+  const candidates = registryPlanFor(configured, requested)
   if (candidates.length === 0) return []
   if (!isPublicRegistryUrl(candidates[0])) return [candidates[0]]
 
@@ -1005,19 +1051,12 @@ async function planInstallRegistries(ctx, name, version, info, job) {
   return unprobed.filter((registry) => !isPublicRegistryUrl(registry))
 }
 
-async function registryConfig(ctx) {
-  const fallbacks = []
-  let resolved = null
+async function pluginRegistries(ctx) {
   try {
-    const info = await ctx.pluginManager.registries()
-    if (typeof info?.resolved === 'string' && /^https?:\/\//i.test(info.resolved)) resolved = info.resolved
-    for (const fallback of Array.isArray(info?.fallbackRegistries) ? info.fallbackRegistries : []) {
-      if (typeof fallback === 'string' && /^https?:\/\//i.test(fallback)) fallbacks.push(fallback)
-    }
+    return await ctx.pluginManager.registries()
   } catch {
-    // The default public registry remains a useful last resort.
+    return null
   }
-  return { resolved, fallbacks }
 }
 
 /**
@@ -1070,12 +1109,25 @@ async function preflightRegistry(registry, name, version) {
  * the profile. The install itself uses a Git spec, but codeload is the same
  * release content and answers a cheap HEAD.
  */
-async function preflightGitHubSource(repo, releaseTag) {
+async function preflightGitHubSource(repo, releaseTag, github) {
   if (typeof repo !== 'string' || typeof releaseTag !== 'string' || releaseTag === '') return false
   const [owner, name] = repo.split('/')
   if (typeof owner !== 'string' || owner === '' || typeof name !== 'string' || name === '') return false
-  const url = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
-    + `/tar.gz/refs/tags/${encodeURIComponent(releaseTag)}`
+  const token = typeof github?.token === 'string' && github.token !== '' ? github.token : null
+  const authenticated = token !== null
+  const headers = { 'user-agent': `dsh-plugin-steward/${STEWARD_VERSION}` }
+  let url
+  if (authenticated) {
+    // The API tarball endpoint accepts the Host's GitHub token; codeload does
+    // not share that authentication. Do not follow its redirect with a token.
+    url = `${GITHUB_API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+      + `/tarball/${encodeURIComponent(releaseTag)}`
+    headers.accept = 'application/vnd.github+json'
+    headers.authorization = `Bearer ${token}`
+  } else {
+    url = `https://codeload.github.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
+      + `/tar.gz/refs/tags/${encodeURIComponent(releaseTag)}`
+  }
   const controller = new AbortController()
   const timer = setTimeout(
     () => controller.abort(),
@@ -1083,8 +1135,22 @@ async function preflightGitHubSource(repo, releaseTag) {
   )
   if (typeof timer.unref === 'function') timer.unref()
   try {
-    const response = await fetch(url, { method: 'HEAD', redirect: 'follow', signal: controller.signal })
-    return response.ok || response.status === 405
+    const response = await fetch(url, {
+      method: authenticated ? 'GET' : 'HEAD',
+      redirect: authenticated ? 'manual' : 'follow',
+      headers,
+      signal: controller.signal,
+    })
+    const answered = response.ok || response.status === 405
+      || (authenticated && response.status >= 300 && response.status < 400)
+    if (authenticated && response.body && typeof response.body.cancel === 'function') {
+      try {
+        await response.body.cancel()
+      } catch {
+        // The preflight result is already known; an unread body is irrelevant.
+      }
+    }
+    return answered
   } catch {
     return false
   } finally {
@@ -1093,11 +1159,68 @@ async function preflightGitHubSource(repo, releaseTag) {
 }
 
 function normalizeRegistryUrl(value) {
-  return `${String(value).trim().replace(/\/+$/, '')}/`
+  if (typeof value !== 'string' || value.trim() === '') return null
+  try {
+    const url = new URL(value.trim())
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
+    if (!url.pathname.endsWith('/')) url.pathname += '/'
+    return url.href
+  } catch {
+    return null
+  }
 }
 
 function isPublicRegistryUrl(value) {
-  return typeof value === 'string' && PUBLIC_REGISTRIES.has(normalizeRegistryUrl(value))
+  const normalized = normalizeRegistryUrl(value)
+  return normalized !== null && PUBLIC_REGISTRIES.has(normalized)
+}
+
+/**
+ * The same ordered registry plan DSH's plugin manager uses: the configured
+ * first registry, then its configured fallbacks, with pnpm's resolved
+ * registry standing for `null`. A private resolved registry is asked alone;
+ * an explicitly requested registry is moved to the front when it belongs to
+ * that plan and is asked alone when it does not.
+ */
+function registryPlanFor(configured, requested) {
+  const settings = configured !== null && typeof configured === 'object' ? configured : {}
+  const own = normalizeRegistryUrl(settings.resolved)
+  const fallbacks = []
+  for (const fallback of Array.isArray(settings.fallbackRegistries) ? settings.fallbackRegistries : []) {
+    const normalized = normalizeRegistryUrl(fallback)
+    if (normalized !== null && !fallbacks.includes(normalized)) fallbacks.push(normalized)
+  }
+  const ownIsPublic = own !== null && (own === 'https://registry.npmjs.org/' || fallbacks.includes(own))
+  const known = []
+  const keys = []
+  const add = (raw) => {
+    let key
+    if (raw === null || raw === undefined) {
+      if (!ownIsPublic) return
+      key = own
+    } else {
+      key = normalizeRegistryUrl(raw)
+      if (key === null) return
+    }
+    if (keys.includes(key)) return
+    known.push(key)
+    keys.push(key)
+  }
+  const configuredFirst = settings.registry === undefined ? null : settings.registry
+  add(configuredFirst)
+  for (const fallback of Array.isArray(settings.fallbackRegistries) ? settings.fallbackRegistries : []) add(fallback)
+
+  const firstRaw = requested === undefined ? configuredFirst : requested
+  const first = firstRaw === null || firstRaw === undefined ? null : normalizeRegistryUrl(firstRaw)
+  if (firstRaw !== null && firstRaw !== undefined && first === null) return []
+  const firstKey = first === null ? own : first
+  const concrete = (registry) => registry ?? own ?? 'https://registry.npmjs.org/'
+  if ((first === null || firstKey === own) && !ownIsPublic) return [concrete(first)]
+  if (!keys.includes(firstKey)) return [concrete(first)]
+  return [
+    concrete(first),
+    ...known.filter((_key, index) => keys[index] !== firstKey).map(concrete),
+  ]
 }
 
 function newRequestId() {
@@ -1526,7 +1649,7 @@ async function computeUpdates(ctx) {
   const packages = {}
 
   await Promise.all(installed.map(async (bundle) => {
-    const info = await inspectBundle(bundle, registries, github)
+    const info = await inspectBundle(ctx, bundle, registries, github)
     packages[bundle.name] = {
       ...info,
       self: bundle.name === SELF_PACKAGE,
@@ -1542,7 +1665,7 @@ async function computeUpdates(ctx) {
   }
 }
 
-async function inspectBundle(bundle, registries, github) {
+async function inspectBundle(ctx, bundle, registries, github) {
   const current = typeof bundle.version === 'string' && bundle.version !== ''
     ? bundle.version
     : null
@@ -1583,6 +1706,14 @@ async function inspectBundle(bundle, registries, github) {
     }
   }
 
+  const canListVersions = typeof ctx.pluginManager?.listVersions === 'function'
+  const firstRegistry = registries[0]
+  if (canListVersions && firstRegistry !== undefined && !isPublicRegistryUrl(firstRegistry)) {
+    // pnpm view (behind DSH listVersions) runs in the profile and carries its
+    // .npmrc credentials. Use it directly for a private/unknown first source.
+    return inspectRegistryListing(ctx, bundle, current, source, firstRegistry)
+  }
+
   let lastError = null
   for (const registry of registries) {
     try {
@@ -1598,6 +1729,26 @@ async function inspectBundle(bundle, registries, github) {
       }
       const currentParsed = parseVersion(current)
       const status = compareVersions(latestParsed, currentParsed) > 0 ? 'update' : 'current'
+      if (status === 'update' && canListVersions) {
+        const verified = await verifyRegistryUpdate(ctx, bundle.name, latest, registry)
+        if (!verified.ok) {
+          return {
+            status: 'unknown',
+            current,
+            latest: null,
+            source,
+            registry: verified.registry || registry,
+            reason: verified.reason,
+          }
+        }
+        return {
+          status: 'update',
+          current,
+          latest,
+          source,
+          registry: verified.registry,
+        }
+      }
       return {
         status,
         current,
@@ -1610,6 +1761,10 @@ async function inspectBundle(bundle, registries, github) {
     }
   }
 
+  if (canListVersions && firstRegistry !== undefined && isPublicRegistryUrl(firstRegistry)) {
+    return inspectRegistryListing(ctx, bundle, current, source, firstRegistry)
+  }
+
   return {
     status: 'unknown',
     current,
@@ -1617,6 +1772,92 @@ async function inspectBundle(bundle, registries, github) {
     source,
     reason: lastError || 'no-registry-answered',
   }
+}
+
+/** Ask DSH's compatibility-aware version listing for a registry target. */
+async function requestRegistryListing(ctx, name, registry) {
+  try {
+    return { listing: await ctx.pluginManager.listVersions(name, { registry }) }
+  } catch (error) {
+    return { reason: `version-check-failed: ${messageOf(error)}` }
+  }
+}
+
+function compatibleListingEntry(listing, expectedVersion = null) {
+  if (listing === null || typeof listing !== 'object') {
+    return { ok: false, reason: 'version-check-failed: empty version listing' }
+  }
+  if (listing.status !== 'listed') {
+    return {
+      ok: false,
+      reason: `version-check-${listing.problem || 'refused'}: ${listing.reason || 'DSH could not list versions'}`,
+    }
+  }
+  const versions = Array.isArray(listing.versions) ? listing.versions : []
+  const entry = expectedVersion === null
+    ? versions.find((candidate) => candidate
+      && typeof candidate.version === 'string'
+      && Array.isArray(candidate.tags)
+      && candidate.tags.includes('latest'))
+    : versions.find((candidate) => candidate && candidate.version === expectedVersion)
+  if (entry === undefined) {
+    return {
+      ok: false,
+      reason: expectedVersion === null
+        ? 'no-latest-tag: the registry listing has no newer latest-tagged version'
+        : `version-check-missing: ${expectedVersion} is not in the newer version listing`,
+    }
+  }
+  if (entry.bundle !== true) {
+    return { ok: false, reason: `latest-not-bundle: ${entry.version} declares no dsh.bundle` }
+  }
+  if (entry.incompatible !== undefined) {
+    const requirements = entry.incompatible?.requirements && typeof entry.incompatible.requirements === 'object'
+      ? Object.entries(entry.incompatible.requirements).map(([key, value]) => `${key} ${value}`).join(', ')
+      : ''
+    return {
+      ok: false,
+      reason: `incompatible-latest: ${entry.version} is rejected by DSH ${entry.incompatible?.runtimeVersion || ''}`
+        + (requirements === '' ? '' : ` (${requirements})`),
+    }
+  }
+  return { ok: true, entry }
+}
+
+async function verifyRegistryUpdate(ctx, name, version, registry) {
+  const requested = await requestRegistryListing(ctx, name, registry)
+  if (requested.listing === undefined) {
+    return { ok: false, registry, reason: requested.reason }
+  }
+  const checked = compatibleListingEntry(requested.listing, version)
+  if (!checked.ok) return { ok: false, registry, reason: checked.reason }
+  return {
+    ok: true,
+    registry: typeof requested.listing.registry === 'string' ? requested.listing.registry : registry,
+  }
+}
+
+async function inspectRegistryListing(ctx, bundle, current, source, registry) {
+  const base = { provider: 'registry', current, source, registry }
+  const requested = await requestRegistryListing(ctx, bundle.name, registry)
+  if (requested.listing === undefined) {
+    return { ...base, status: 'unknown', latest: null, reason: requested.reason }
+  }
+  const checked = compatibleListingEntry(requested.listing)
+  const actualRegistry = typeof requested.listing.registry === 'string' ? requested.listing.registry : registry
+  if (!checked.ok) {
+    return { ...base, status: 'unknown', latest: null, registry: actualRegistry, reason: checked.reason }
+  }
+  const latest = checked.entry.version
+  const latestParsed = parseVersion(latest)
+  const currentParsed = parseVersion(current)
+  if (latestParsed === null) {
+    return { ...base, status: 'unknown', latest: null, registry: actualRegistry, reason: 'unreadable-latest-version' }
+  }
+  if (currentParsed !== null && compareVersions(latestParsed, currentParsed) <= 0) {
+    return { ...base, status: 'current', latest, registry: actualRegistry }
+  }
+  return { ...base, status: 'update', latest, registry: actualRegistry }
 }
 
 async function inspectGitHubBundle(bundle, parsed, current, source, github) {
@@ -1754,8 +1995,14 @@ function buildGitHubSpec(owner, repo, ref, path) {
   if (!isRepoPart(owner) || !isRepoPart(repo) || !isSafeGitRef(ref)) {
     throw new Error('Unsafe GitHub release reference.')
   }
-  const pathPart = typeof path === 'string' && path !== '' ? `&path:${path}` : ''
-  return `git+https://github.com/${owner}/${repo}.git${pathPart}#${ref}`
+  // pnpm only reads parameters after the hash (`<ref>&path:<dir>`). Keep the
+  // subdirectory inside the fragment so it never becomes part of the repo URL.
+  const normalizedPath = typeof path === 'string' && path !== '' ? normalizeGitPath(path) : null
+  if (typeof path === 'string' && path !== '' && normalizedPath === null) {
+    throw new Error('Unsafe GitHub subdirectory.')
+  }
+  const pathPart = normalizedPath === null ? '' : `&path:${normalizedPath}`
+  return `git+https://github.com/${owner}/${repo}.git#${ref}${pathPart}`
 }
 
 function isGitHubSpec(value) {
@@ -1763,7 +2010,30 @@ function isGitHubSpec(value) {
   if (!value.startsWith('git+https://github.com/')) return false
   const fragment = value.lastIndexOf('#')
   if (fragment <= 0 || fragment === value.length - 1) return false
-  return isSafeGitRef(value.slice(fragment + 1))
+  return parseGitSpecFragment(value.slice(fragment + 1)) !== null
+}
+
+/**
+ * Read the `#<ref>&path:<dir>` fragment pnpm accepts. The ref may appear on
+ * either side of a single path parameter; unknown or repeated parameters are
+ * refused so this validator never accepts more than a pinned GitHub source.
+ */
+function parseGitSpecFragment(fragment) {
+  let ref = null
+  let path = null
+  for (const part of String(fragment).split('&')) {
+    if (part.startsWith('path:')) {
+      if (path !== null) return null
+      const raw = part.slice('path:'.length)
+      if (raw === '') return null
+      path = normalizeGitPath(raw)
+      if (path === null) return null
+      continue
+    }
+    if (ref !== null || !isSafeGitRef(part)) return null
+    ref = part
+  }
+  return ref === null ? null : { ref, path }
 }
 
 function githubRollbackSpecs(parsed, current, source) {
@@ -1771,13 +2041,17 @@ function githubRollbackSpecs(parsed, current, source) {
   const add = (value) => {
     if (typeof value === 'string' && value !== '' && !specs.includes(value)) specs.push(value)
   }
+  const exact = (ref) => {
+    if (!isSafeGitRef(ref)) return
+    add(buildGitHubSpec(parsed.owner, parsed.repo, ref, parsed.path))
+  }
 
   // A source pinned to a commit is the most exact rollback target.
-  if (parsed.ref !== null && /^[0-9a-f]{7,40}$/i.test(parsed.ref)) add(source)
+  if (parsed.ref !== null && /^[0-9a-f]{7,40}$/i.test(parsed.ref)) exact(parsed.ref)
   add(buildGitHubSpec(parsed.owner, parsed.repo, `v${current}`, parsed.path))
   add(buildGitHubSpec(parsed.owner, parsed.repo, current, parsed.path))
   // A branch/tag source is a last resort if neither version tag exists.
-  if (parsed.ref !== null) add(source)
+  if (parsed.ref !== null) exact(parsed.ref)
   return specs
 }
 
@@ -1797,7 +2071,7 @@ function githubAccess() {
 async function githubJson(path, github) {
   const headers = {
     accept: 'application/vnd.github+json',
-    'user-agent': 'dsh-plugin-steward/1.2.3',
+    'user-agent': `dsh-plugin-steward/${STEWARD_VERSION}`,
   }
   if (github && github.token !== null) headers.authorization = `Bearer ${github.token}`
   const response = await fetch(`${GITHUB_API}${path}`, {
@@ -1813,38 +2087,7 @@ async function githubJson(path, github) {
  * installing from it never leaks package names to a public fallback.
  */
 async function registryUrls(ctx) {
-  const urls = []
-  const add = (value) => {
-    if (typeof value !== 'string') return
-    const trimmed = value.trim().replace(/\/+$/, '')
-    if (!/^https?:\/\//i.test(trimmed)) return
-    if (!urls.includes(trimmed)) urls.push(trimmed)
-  }
-
-  let info = null
-  try {
-    info = await ctx.pluginManager.registries()
-  } catch {
-    // The default public registry remains a useful last resort.
-  }
-
-  const primary = typeof info?.resolved === 'string' && info.resolved !== ''
-    ? info.resolved
-    : (typeof info?.registry === 'string' && info.registry !== '' ? info.registry : null)
-
-  if (primary !== null) {
-    add(primary)
-    const normalized = primary.trim().replace(/\/+$/, '')
-    if (!isPublicRegistryUrl(normalized)) return urls
-    for (const fallback of Array.isArray(info?.fallbackRegistries) ? info.fallbackRegistries : []) {
-      add(fallback)
-    }
-  } else if (Array.isArray(info?.fallbackRegistries)) {
-    for (const fallback of info.fallbackRegistries) add(fallback)
-  }
-
-  add('https://registry.npmjs.org/')
-  return urls
+  return registryPlanFor(await pluginRegistries(ctx), undefined)
 }
 
 async function readLatest(registry, name) {
@@ -1870,7 +2113,7 @@ async function fetchJson(url, accept = 'application/json', timeoutMs = FETCH_TIM
   const response = await fetch(url, {
     headers: {
       accept,
-      'user-agent': 'dsh-plugin-steward/1.2.3',
+      'user-agent': `dsh-plugin-steward/${STEWARD_VERSION}`,
     },
     signal: AbortSignal.timeout(timeoutMs),
   })

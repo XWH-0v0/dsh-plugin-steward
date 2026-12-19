@@ -78,19 +78,28 @@ reason can be copied for a bug report. Failed results include a top-level `reaso
 
 ## Update sources
 
-- npm registry packages compare their registry's `latest` dist-tag.
+- npm registry packages compare their registry's `latest` dist-tag. A newer target is offered
+  only when DSH's `pluginManager.listVersions` reports that it declares a bundle and is
+  compatible with the running DSH; incompatible or non-bundle releases are not advertised.
+- Registry lookups follow DSH's configured registry plan. Public registries use the fast
+  metadata path followed by the compatibility check; private or unknown registries are read
+  through DSH's authenticated `listVersions` (`pnpm view` in the profile), so `.npmrc`
+  credentials and proxies apply.
 - Explicit GitHub package sources compare the latest GitHub Release whose tag is a SemVer
   version. The update installs that release tag as an exact Git spec and rolls back to the
   old version's tag (or the original commit for a pinned source).
 - GitHub release assets are not downloaded; the release tag is installed.
 - Public GitHub repositories work without credentials. For a private repository or higher
   rate limits, set `GITHUB_TOKEN`, `GH_TOKEN`, or `GITHUB_PAT` in the Host environment. The
-  Git install itself still needs Git credentials configured for the Host.
+  token is used for `api.github.com` release lookups and for an authenticated API tarball
+  preflight that does not follow redirects to codeload. The Git install itself still needs
+  Git credentials configured for the Host.
 - Local paths, `link:`, GitHub sources without a SemVer release, tarball installs, and read-only
   bundles are not auto-updated. Plugin Steward itself is auto-updated only when it is installed
   from a GitHub source.
-- `pluginManager.installBundle` checks compatibility with the running DSH version; a
-  failure triggers rollback.
+- Installs pass `expected: { name, version }` to `pluginManager.installBundle`, which checks
+  package identity, version, and DSH compatibility; a failed install triggers rollback. If
+  the files install but activation fails, the result is reported as failed, not as success.
 - Changes that need a DSH restart are reported as `restart-required` instead of claiming the
   new code is already live.
 
